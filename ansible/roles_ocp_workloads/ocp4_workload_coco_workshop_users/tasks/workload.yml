@@ -100,6 +100,63 @@
     path: "{{ ocp4_workload_coco_workshop_users_tmp_htpasswd }}"
     state: absent
 
+- name: Extend the OAuth access token lifetime
+  # oc login stores a bearer OAuth token in each persona kubeconfig and
+  # nothing ever refreshes it: the terminal tabs only export KUBECONFIG, so
+  # when the token expires (default accessTokenMaxAgeSeconds, 24h) the tab
+  # is logged out of the cluster until someone logs in again by hand. Seven
+  # days outlives any lab run.
+  kubernetes.core.k8s:
+    state: patched
+    api_version: config.openshift.io/v1
+    kind: OAuth
+    name: cluster
+    definition:
+      spec:
+        tokenConfig:
+          accessTokenMaxAgeSeconds: >-
+            {{ ocp4_workload_coco_workshop_users_token_max_age_seconds | int }}
+
+- name: Restart the OAuth server to apply the token lifetime
+  # The oauth-server reads its configuration at startup: for a
+  # tokenConfig-only change the operator updates the configmap but does not
+  # roll the pods (observed on 4.22), so tokens would keep being minted
+  # with the previous lifetime until the server is restarted by hand.
+  kubernetes.core.k8s:
+    state: patched
+    api_version: apps/v1
+    kind: Deployment
+    name: oauth-openshift
+    namespace: openshift-authentication
+    definition:
+      spec:
+        template:
+          metadata:
+            annotations:
+              coco.workshop.users/oauth-restarted-at: "{{ now(utc=true, fmt='%Y%m%d%H%M%S') }}"
+
+- name: Wait for the OAuth server rollout
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: oauth-openshift
+    namespace: openshift-authentication
+  register: r_coco_oauth_rollout
+  until:
+    - r_coco_oauth_rollout.resources | length > 0
+    - r_coco_oauth_rollout.resources[0].status.updatedReplicas | default(0) | int >= 1
+    - r_coco_oauth_rollout.resources[0].status.availableReplicas | default(0) | int >= 1
+  delay: 10
+  retries: 30
+
+- name: Let the OAuth server endpoints settle
+  # The rolling update briefly leaves the old and the new pod behind the
+  # service; give the old pod time to terminate so the persona logins below
+  # cannot be served by a server still minting tokens with the old
+  # lifetime.
+  ansible.builtin.pause:
+    seconds: 15
+
 # ---------------------------------------------------------------------------
 # Kubeconfigs (one per persona, owned by the bastion student user)
 # ---------------------------------------------------------------------------
