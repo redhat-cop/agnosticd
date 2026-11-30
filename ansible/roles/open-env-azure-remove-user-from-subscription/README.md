@@ -24,9 +24,24 @@ Collection         Version
 azure.azcollection 1.12.0
 azure.rm           0.0.6
 
-Python packages (execution environment): azure-identity, azure-mgmt-resource,
-azure-mgmt-network, requests. Optional but recommended:
-``azure-mgmt-redhatopenshift`` (otherwise ARO delete uses ``az aro``).
+Python 3.8+ packages (deployer execution environment): azure-identity,
+azure-mgmt-resource, azure-mgmt-network, requests,
+``azure-mgmt-redhatopenshift==1.4.0`` and ``azure-mgmt-core>=1.3.2,<2.0.0``.
+Rebuild the EE before use; there is no ARO CLI fallback. Bastion requirements
+do not install packages into the deployer EE.
+
+The module lives in ``ansible/library`` with shared utilities in
+``ansible/module_utils``. External playbooks must add these directories to
+``ANSIBLE_LIBRARY`` and ``ANSIBLE_MODULE_UTILS`` respectively.
+This role explicitly sets ``full_subscription: true``. Scoped callers must
+pass ``resource_groups`` instead; an empty list is a no-op.
+
+The deny policy permits subnet updates needed for NAT detachment. RBAC
+revocation remains the primary control on user writes during cleanup.
+Cleanup makes at most two passes and fails if final RG/ARO discovery fails
+or non-ignored resources remain. VisualStudioOnline deletion errors are
+best-effort and remain visible in the returned messages. Failed cleanup
+retains the deny policy and allocation tags for investigation and retry.
 
 Role Variables
 --------------

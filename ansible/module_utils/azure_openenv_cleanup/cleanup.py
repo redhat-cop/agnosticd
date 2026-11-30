@@ -7,7 +7,7 @@ topo-sorted RG delete, leftover abort). Does NOT release pool allocations —
 Sandbox API owns that (standalone clean_sub is the ops exception).
 """
 
-from __future__ import absolute_import, division, print_function
+from __future__ import annotations
 
 __metaclass__ = type
 
@@ -15,6 +15,7 @@ import re
 import sys
 import time
 from collections import defaultdict, deque
+from urllib.parse import urlparse
 
 try:
     import requests
@@ -186,13 +187,34 @@ def _arm_headers(credential) -> dict[str, str]:
 
 
 def _arm_get(credential, path: str, api: str) -> tuple[int, dict | list | str]:
+    """Read every list page; retry transient errors without losing later pages."""
     url = f"{ARM_BASE}{path}?api-version={api}"
-    resp = requests.get(url, headers=_arm_headers(credential), timeout=60)
-    try:
-        body = resp.json()
-    except Exception:
-        body = resp.text
-    return resp.status_code, body
+    values = []
+    seen = set()
+    while url:
+        if urlparse(url).scheme != "https" or urlparse(url).netloc != "management.azure.com" or url in seen:
+            raise RuntimeError("Invalid or repeated ARM pagination URL")
+        seen.add(url)
+        for attempt in range(3):
+            try:
+                resp = requests.get(url, headers=_arm_headers(credential), timeout=60)
+                if resp.status_code != 429 and resp.status_code < 500:
+                    break
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+                if attempt == 2:
+                    print("WARNING: ARM list failed after three attempts")
+                    return 503, {}
+            if attempt < 2:
+                time.sleep(2 ** attempt)
+        try:
+            body = resp.json()
+        except ValueError:
+            body = resp.text
+        if resp.status_code != 200 or not isinstance(body, dict) or "value" not in body:
+            return resp.status_code, body
+        values.extend(body["value"] or [])
+        url = body.get("nextLink")
+    return 200, {"value": values}
 
 
 def _arm_delete_and_wait(
@@ -245,8 +267,10 @@ def _arm_delete_and_wait(
 
 
 def _normalize_rg_filter(only_resource_groups):
-    if not only_resource_groups:
+    if only_resource_groups is None:
         return None
+    if any(not isinstance(name, str) or not name.strip() for name in only_resource_groups):
+        raise ValueError("Resource group names must be non-empty strings")
     return {name.lower(): name for name in only_resource_groups}
 
 
@@ -440,33 +464,6 @@ def clear_subnet_nat_gateways(network: NetworkManagementClient, subnet_ids: list
             print(f"WARNING: {subname}: failed to clear NAT on {subnet_id}: {e}")
 
 
-def delete_nat_gateways_for_subnets(
-    network: NetworkManagementClient, subnet_ids: list[str], subname: str
-) -> None:
-    """Remove NAT GWs in ARO VNet RGs so ARO delete does not need natGateways/join."""
-    target_rgs = set()
-    for subnet_id in subnet_ids:
-        parts = _subnet_parts(subnet_id or "")
-        if parts:
-            target_rgs.add(parts[0].lower())
-    if not target_rgs:
-        return
-    try:
-        gateways = list(network.nat_gateways.list_all())
-    except Exception as e:
-        print(f"WARNING: {subname}: could not list NAT gateways: {e}")
-        return
-    for gw in gateways:
-        gw_rg = _rg_from_arm_id(getattr(gw, "id", None))
-        if not gw_rg or gw_rg.lower() not in target_rgs:
-            continue
-        print(f"Deleting NAT gateway {gw.name} in {gw_rg} ({subname})")
-        try:
-            network.nat_gateways.begin_delete(gw_rg, gw.name).result()
-        except Exception as e:
-            print(f"WARNING: {subname}: failed to delete NAT gateway {gw.name}: {e}")
-
-
 def _aro_subnet_ids(cluster) -> list[str]:
     ids: list[str] = []
     master = getattr(cluster, "master_profile", None)
@@ -507,79 +504,17 @@ def _aro_cluster_in_scope(cluster, only_resource_groups):
     if only_resource_groups is None:
         return True
     rg_name = cluster.id.split("/")[4]
-    if _rg_allowed(rg_name, only_resource_groups):
-        return True
-    managed = _aro_managed_rg(cluster)
-    if managed and _rg_allowed(managed, only_resource_groups):
-        return True
-    for subnet_id in _aro_subnet_ids(cluster):
-        parts = _subnet_parts(subnet_id)
-        if parts and _rg_allowed(parts[0], only_resource_groups):
-            return True
-    return False
+    # A shared network or managed RG is not authority to delete another cluster.
+    return _rg_allowed(rg_name, only_resource_groups)
 
-
-
-def _az_aro_list(sub_id):
-    """List ARO clusters via Azure CLI when SDK is unavailable."""
-    import json
-    import subprocess
-    try:
-        out = subprocess.check_output(
-            [
-                "az", "aro", "list",
-                "--subscription", sub_id,
-                "-o", "json",
-            ],
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        return json.loads(out or "[]")
-    except Exception as e:
-        print("WARNING: az aro list failed: {0}".format(e))
-        return []
-
-
-def _az_aro_delete(sub_id, rg_name, cluster_name, subname):
-    import subprocess
-    print(
-        "Deleting ARO cluster {0} in {1} ({2}) via az cli".format(
-            cluster_name, rg_name, subname
-        )
-    )
-    try:
-        subprocess.check_call(
-            [
-                "az", "aro", "delete",
-                "--subscription", sub_id,
-                "--resource-group", rg_name,
-                "--name", cluster_name,
-                "--yes",
-            ]
-        )
-    except Exception as e:
-        print("WARNING: {0}: az aro delete failed: {1}".format(subname, e))
 
 
 def leftover_aro_clusters(credential, sub_id, only_resource_groups=None):
-    if HAS_ARO:
-        aro_client = AzureRedHatOpenShiftClient(credential, sub_id)
-        return [
-            c.name
-            for c in aro_client.open_shift_clusters.list()
-            if _aro_cluster_in_scope(c, only_resource_groups)
-        ]
-    names = []
-    for c in _az_aro_list(sub_id):
-        # CLI JSON uses id / name / resourceGroup
-        cid = c.get("id") or ""
-        rg = c.get("resourceGroup") or (cid.split("/")[4] if "/resourceGroups/" in cid else "")
-        name = c.get("name")
-        if not name:
-            continue
-        if only_resource_groups is None or _rg_allowed(rg, only_resource_groups):
-            names.append(name)
-    return names
+    aro_client = AzureRedHatOpenShiftClient(credential, sub_id)
+    return [
+        c.name for c in aro_client.open_shift_clusters.list()
+        if _aro_cluster_in_scope(c, only_resource_groups)
+    ]
 
 
 def wait_for_aro_absent(aro_client, rg_name: str, cluster_name: str, subname: str, timeout: int = 1800) -> bool:
@@ -600,29 +535,6 @@ def wait_for_aro_absent(aro_client, rg_name: str, cluster_name: str, subname: st
 
 
 def delete_aro_clusters(credential, sub_id, subname, dryrun, only_resource_groups=None):
-    if not HAS_ARO:
-        for c in _az_aro_list(sub_id):
-            cid = c.get("id") or ""
-            rg_name = c.get("resourceGroup") or (
-                cid.split("/")[4] if "/resourceGroups/" in cid else ""
-            )
-            name = c.get("name")
-            if not name or not rg_name:
-                continue
-            if only_resource_groups is not None and not _rg_allowed(
-                rg_name, only_resource_groups
-            ):
-                continue
-            if dryrun:
-                print(
-                    "Would delete ARO cluster {0} in {1} ({2})".format(
-                        name, rg_name, subname
-                    )
-                )
-                continue
-            _az_aro_delete(sub_id, rg_name, name, subname)
-        return
-
     aro_client = AzureRedHatOpenShiftClient(credential, sub_id)
     network = NetworkManagementClient(credential, sub_id)
     for cluster in list(aro_client.open_shift_clusters.list()):
@@ -636,9 +548,9 @@ def delete_aro_clusters(credential, sub_id, subname, dryrun, only_resource_group
         if state == "Deleting":
             wait_for_aro_absent(aro_client, rg_name, cluster.name, subname)
             continue
-        subnet_ids = _aro_subnet_ids(cluster)
+        subnet_ids = [sid for sid in _aro_subnet_ids(cluster)
+                      if _rg_allowed(_rg_from_arm_id(sid) or "", only_resource_groups)]
         clear_subnet_nat_gateways(network, subnet_ids, subname)
-        delete_nat_gateways_for_subnets(network, subnet_ids, subname)
         try:
             poller = aro_client.open_shift_clusters.begin_delete(rg_name, cluster.name)
             poller.result()
@@ -650,14 +562,13 @@ def delete_aro_clusters(credential, sub_id, subname, dryrun, only_resource_group
             if "InvalidLinkedSubnet" in err or "LinkedAuthorizationFailed" in err:
                 print(f"WARNING: {subname}: ARO delete blocked on NAT; retrying after NAT teardown")
                 clear_subnet_nat_gateways(network, subnet_ids, subname)
-                delete_nat_gateways_for_subnets(network, subnet_ids, subname)
                 try:
                     poller = aro_client.open_shift_clusters.begin_delete(rg_name, cluster.name)
                     poller.result()
                     continue
                 except Exception as e2:
                     err = str(e2)
-            print(f"WARNING: {subname}: ARO cluster delete failed: {e}")
+            print(f"WARNING: {subname}: ARO cluster delete failed: {err}")
             print(f"Continuing with resource group cleanup ({subname})...")
 
 
@@ -680,18 +591,8 @@ def delete_resource_groups(
     deps = collect_rg_dependencies(credential, sub_id, rg_names)
     ordered = deletion_order(rg_names, deps)
 
-    if HAS_ARO:
-        aro_client = AzureRedHatOpenShiftClient(credential, sub_id)
-        protected = aro_protected_resource_groups(aro_client)
-    else:
-        protected = set()
-        for c in _az_aro_list(sub_id):
-            cid = c.get("id") or ""
-            rg = (c.get("resourceGroup") or "").lower()
-            if rg:
-                protected.add(rg)
-            if "/resourceGroups/" in cid:
-                protected.add(cid.split("/")[4].lower())
+    aro_client = AzureRedHatOpenShiftClient(credential, sub_id)
+    protected = aro_protected_resource_groups(aro_client)
     if protected:
         print(f"Skipping ARO-protected resource groups while clusters exist ({subname}): {', '.join(sorted(protected))}")
 
@@ -707,7 +608,7 @@ def delete_resource_groups(
     while remaining:
         failed_this_pass: list[str] = []
         for name in remaining:
-            print(f"Deleting resource group {name} in {subname}")
+            print(f"{'Would delete' if dryrun else 'Deleting'} resource group {name} in {subname}")
             if dryrun:
                 continue
             try:
@@ -741,7 +642,7 @@ def leftover_resource_groups(resource_client) -> list[str]:
         return sorted(rg.name for rg in resource_client.resource_groups.list())
     except Exception as e:
         print(f"WARNING: could not re-list resource groups: {e}")
-        return ["<list-failed>"]
+        raise RuntimeError("Could not verify remaining resource groups") from e
 
 
 
@@ -757,11 +658,12 @@ def get_credential(auth_source="cli"):
 
 
 class CleanupResult(object):
-    def __init__(self, failed_rgs=None, leftover_rgs=None, leftover_aro=None, messages=None):
+    def __init__(self, failed_rgs=None, leftover_rgs=None, leftover_aro=None, messages=None, changed=False):
         self.failed_rgs = list(failed_rgs or [])
         self.leftover_rgs = list(leftover_rgs or [])
         self.leftover_aro = list(leftover_aro or [])
         self.messages = list(messages or [])
+        self.changed = changed
 
     @property
     def ok(self):
@@ -777,6 +679,7 @@ def cleanup_azure_subscription(
     label=None,
     credential=None,
     log=None,
+    full_subscription=False,
 ):
     """Clean Azure resources in a subscription (or a subset of RGs).
 
@@ -791,11 +694,17 @@ def cleanup_azure_subscription(
     :param log: callable(msg) for output (defaults to print)
     :returns: CleanupResult
     """
+    allowed = _normalize_rg_filter(only_resource_groups)
+    if full_subscription and allowed is not None:
+        raise ValueError("full_subscription and resource_groups are mutually exclusive")
+    if allowed is None and not full_subscription:
+        raise ValueError("Specify resource_groups or explicitly set full_subscription=true")
+    if allowed == {}:
+        return CleanupResult()
     if not HAS_AZURE:
         raise RuntimeError("Azure SDK dependencies missing: {0}".format(IMPORT_ERROR))
     if not HAS_ARO:
-        # ARO SDK optional — delete_aro_clusters falls back to `az aro`.
-        pass
+        raise RuntimeError("Install azure-mgmt-redhatopenshift==1.4.0 in the deployer execution environment")
 
     def _default_log(msg):
         sys.stdout.write(str(msg) + "\n")
@@ -815,49 +724,44 @@ def cleanup_azure_subscription(
     try:
         subname = label or subscription_id
         cred = credential or get_credential(auth_source)
-        allowed = _normalize_rg_filter(only_resource_groups)
         ignore_prefixes = list(ignore_leftover_prefixes or [])
-
-        delete_aro_clusters(
-            cred, subscription_id, subname, dry_run, only_resource_groups=allowed
-        )
-
+        if any(not prefix.strip() for prefix in ignore_prefixes):
+            raise ValueError("Ignored prefixes must not be empty")
         resource_client = ResourceManagementClient(cred, subscription_id)
-        delete_blocking_resources(
-            resource_client,
-            cred,
-            subscription_id,
-            subname,
-            dry_run,
-            only_resource_groups=allowed,
-        )
-
-        failed_rgs = delete_resource_groups(
-            resource_client,
-            cred,
-            subscription_id,
-            subname,
-            dry_run,
-            only_resource_groups=allowed,
-        )
-
+        changed = any(_rg_allowed(rg.name, allowed) for rg in resource_client.resource_groups.list())
         leftover = []
         still_aro = []
-        if not dry_run:
-            leftover_all = leftover_resource_groups(resource_client)
-            if allowed is not None:
-                leftover = [n for n in leftover_all if n.lower() in allowed]
-            else:
-                leftover = leftover_all
-            leftover = [n for n in leftover if not _ignore_leftover(n, ignore_prefixes)]
+        failed_rgs = []
+        # One bounded second pass catches RGs created while policy propagates.
+        for attempt in range(1 if dry_run else 2):
+            delete_aro_clusters(cred, subscription_id, subname, dry_run, only_resource_groups=allowed)
+            # Never pre-clean nested resources in RGs still owned/used by ARO.
+            protected = aro_protected_resource_groups(AzureRedHatOpenShiftClient(cred, subscription_id))
+            safe_rgs = {rg.name.lower(): rg.name for rg in resource_client.resource_groups.list()
+                        if _rg_allowed(rg.name, allowed) and rg.name.lower() not in protected}
+            changed = changed or bool(safe_rgs)
+            delete_blocking_resources(resource_client, cred, subscription_id, subname, dry_run,
+                                      only_resource_groups=safe_rgs)
+            failed_rgs = delete_resource_groups(resource_client, cred, subscription_id, subname,
+                                                dry_run, only_resource_groups=allowed)
+            failed_rgs = [n for n in failed_rgs if not _ignore_leftover(n, ignore_prefixes)]
+            if dry_run:
+                break
+            leftover = [n for n in leftover_resource_groups(resource_client)
+                        if _rg_allowed(n, allowed) and not _ignore_leftover(n, ignore_prefixes)]
             still_aro = leftover_aro_clusters(
                 cred, subscription_id, only_resource_groups=allowed
             )
+            if not leftover and not still_aro:
+                break
+            if attempt == 0:
+                _log("Retrying cleanup for remaining resources (second and final pass)")
 
         result = CleanupResult(
             failed_rgs=failed_rgs,
             leftover_rgs=leftover,
             leftover_aro=still_aro,
+            changed=changed,
         )
         if not result.ok and not dry_run:
             _log("WARNING: Azure cleanup incomplete for {0}:".format(subname))

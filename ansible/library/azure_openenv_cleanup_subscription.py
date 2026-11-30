@@ -11,7 +11,6 @@ DOCUMENTATION = r'''
 ---
 module: azure_openenv_cleanup_subscription
 short_description: Hardened Azure open-environment subscription / RG cleanup
-version_added: "2.9"
 description:
   - Deletes ARO clusters (with NAT teardown), nested blockers (AIServices,
     Resource Mover, etc.), then topo-sorted resource groups.
@@ -32,10 +31,14 @@ options:
   resource_groups:
     description:
       - If set, only these resource groups (and in-scope ARO/blockers) are deleted.
-      - Omit for full subscription cleanup (pooled sandbox destroy).
+      - An empty list is a no-op. Omit only with full_subscription=true.
     type: list
     elements: str
     required: false
+  full_subscription:
+    description: Explicitly authorize cleanup of every resource group in the subscription.
+    type: bool
+    default: false
   ignore_leftover_prefixes:
     description:
       - Leftover RG name prefixes that do not fail the module (e.g. VisualStudioOnline-).
@@ -59,6 +62,7 @@ EXAMPLES = r'''
   azure_openenv_cleanup_subscription:
     subscription_id: "{{ pool_subscription_id }}"
     auth_source: cli
+    full_subscription: true
     ignore_leftover_prefixes:
       - VisualStudioOnline-
 
@@ -114,6 +118,7 @@ def main():
             subscription_id=dict(type='str', required=True),
             auth_source=dict(type='str', default='cli', choices=['cli', 'env']),
             resource_groups=dict(type='list', elements='str', required=False, default=None),
+            full_subscription=dict(type='bool', default=False),
             ignore_leftover_prefixes=dict(type='list', elements='str', default=[]),
             dry_run=dict(type='bool', default=False),
             label=dict(type='str', required=False, default=None),
@@ -126,11 +131,8 @@ def main():
             msg='Failed to import azure_openenv_cleanup: {0}'.format(CLEANUP_IMPORT_ERROR),
             exception=traceback.format_exc(),
         )
-    if not HAS_AZURE:
-        module.fail_json(
-            msg='Azure Python SDK dependencies missing: {0}'.format(IMPORT_ERROR),
-        )
-    # azure-mgmt-redhatopenshift preferred; cleanup falls back to `az aro` if missing.
+    # The cleanup helper validates scope before loading credentials/clients,
+    # so an explicitly empty scope remains a no-op even without Azure SDKs.
 
     dry_run = module.params['dry_run'] or module.check_mode
     messages = []
@@ -145,6 +147,7 @@ def main():
             auth_source=module.params['auth_source'],
             dry_run=dry_run,
             only_resource_groups=module.params['resource_groups'],
+            full_subscription=module.params['full_subscription'],
             ignore_leftover_prefixes=module.params['ignore_leftover_prefixes'],
             label=module.params['label'],
             log=_log,
@@ -157,7 +160,7 @@ def main():
         )
 
     payload = dict(
-        changed=not dry_run,
+        changed=result.changed,
         failed_rgs=result.failed_rgs,
         leftover_rgs=result.leftover_rgs,
         leftover_aro=result.leftover_aro,

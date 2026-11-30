@@ -24,8 +24,24 @@ Collection         Version
 azure.azcollection 1.9.0
 azure.rm           0.0.6
 
-Also requires ``azure-mgmt-redhatopenshift`` in the execution environment
-(see config ``requirements_azure.txt``).
+Requires Python 3.8+, ``azure-identity``, ``azure-mgmt-resource``,
+``azure-mgmt-network``, ``requests``, ``azure-mgmt-redhatopenshift==1.4.0``
+and ``azure-mgmt-core>=1.3.2,<2.0.0`` in the deployer execution environment.
+Rebuild the EE before using this role; the bastion's config
+``requirements_azure.txt`` does not supply module dependencies.
+There is no Azure CLI fallback for ARO discovery or deletion.
+
+The shared module and utilities live in ``ansible/library`` and
+``ansible/module_utils``. Run the repository's playbooks from ``ansible/``;
+external playbooks must add these directories to ``ANSIBLE_LIBRARY`` and
+``ANSIBLE_MODULE_UTILS`` respectively.
+
+An empty ``resource_groups`` list performs no work. Full-subscription cleanup
+requires explicit ``full_subscription: true`` and cannot be combined with a
+resource-group filter. ARO selection uses the cluster's owning RG; shared
+subnet references do not authorize deleting another tenant's cluster.
+NAT detachment is restricted to the requested RGs. Cross-scope network
+blockers require separate operator cleanup; this role does not expand scope.
 
 Role Variables
 --------------
