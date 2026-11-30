@@ -303,15 +303,19 @@
 # ---------------------------------------------------------------------------
 
 - name: Render initdata.toml
+  # Only rendered when the deploy pre-bakes INITDATA into peer-pods-cm
+  # (ocp4_workload_coco_helm_install_initdata_enabled): then the same file
+  # also feeds the INITDATA encoding, the PCR8 measurement and veritas.
+  # Without the flag nothing is rendered — the student sets their own
+  # initdata per the guide, and no PCR8 reference value is registered for
+  # an initdata the deploy never applied.
+  when: ocp4_workload_coco_helm_install_initdata_enabled | bool
   ansible.builtin.template:
     src: initdata.toml.j2
     dest: "{{ ocp4_workload_coco_helm_install_workdir }}/initdata.toml"
     mode: "0644"
 
 - name: Encode INITDATA (gzip + base64)
-  # Only needed when the deploy pre-bakes INITDATA into peer-pods-cm
-  # (ocp4_workload_coco_helm_install_initdata_enabled); the initdata.toml
-  # itself is always rendered above for the PCR8 / RVPS reference values.
   when: ocp4_workload_coco_helm_install_initdata_enabled | bool
   ansible.builtin.shell: |
     set -euo pipefail
@@ -326,7 +330,10 @@
 
 - name: Compute PCR8 measurement of the initdata
   # PCR8 = sha256(32 zero bytes || sha256(initdata.toml)), the same value the
-  # guide computes with xxd; python3 avoids depending on vim-common.
+  # guide computes with xxd; python3 avoids depending on vim-common. Only
+  # meaningful for the pre-baked initdata; when the student sets their own
+  # initdata they register its PCR8 themselves (guide: configure-trustee).
+  when: ocp4_workload_coco_helm_install_initdata_enabled | bool
   ansible.builtin.shell: |
     set -euo pipefail
     python3 - <<'PY'
@@ -341,6 +348,7 @@
   changed_when: false
 
 - name: Set PCR8 fact
+  when: ocp4_workload_coco_helm_install_initdata_enabled | bool
   ansible.builtin.set_fact:
     _coco_pcr8: "{{ r_coco_pcr8.stdout | trim }}"
 
@@ -387,6 +395,17 @@
   # downloads its public key at runtime, so a transient network failure is
   # possible. The run is deterministic and only writes a local file, so
   # retrying is safe.
+  #
+  # The initdata is only mounted and measured when the deploy pre-bakes
+  # INITDATA into peer-pods-cm; otherwise veritas is given no --initdata at
+  # all, so it registers no PCR8 reference value — the student's own
+  # initdata (guide: configure-trustee / custom-initdata) would measure
+  # differently and must be registered by them.
+  vars:
+    _coco_veritas_initdata_opts: >-
+      {{ ('-v ' ~ ocp4_workload_coco_helm_install_workdir
+          ~ '/initdata.toml:/initdata.toml:Z --initdata /initdata.toml')
+         if ocp4_workload_coco_helm_install_initdata_enabled | bool else '' }}
   ansible.builtin.command: >-
     podman --root {{ ocp4_workload_coco_helm_install_podman_root }}
     run --rm
@@ -394,14 +413,13 @@
     -v {{ ocp4_workload_coco_helm_install_workdir }}:/workdir:Z
     -w /workdir
     -v {{ ocp4_workload_coco_helm_install_workdir }}/cluster-pull-secret.json:/pull-secret.json:Z
-    -v {{ ocp4_workload_coco_helm_install_workdir }}/initdata.toml:/initdata.toml:Z
+    {{ _coco_veritas_initdata_opts }}
     -e REGISTRY_AUTH_FILE=/pull-secret.json
     {{ ocp4_workload_coco_helm_install_coco_tools_image }}
     veritas
     --platform azure
     --tee {{ ocp4_workload_coco_helm_install_veritas_tee }}
     --authfile /pull-secret.json
-    --initdata /initdata.toml
     --rekor-url {{ ocp4_workload_coco_helm_install_rekor_url }}
     --rekor-pub-key-url {{ ocp4_workload_coco_helm_install_rekor_pub_key_url }}
   register: r_coco_veritas
@@ -552,7 +570,9 @@
     data:
       coco_cluster_domain: "{{ _coco_cluster_domain }}"
       coco_kbs_route: "{{ _coco_kbs_url }}"
-      coco_pcr8: "{{ _coco_pcr8 }}"
+      # Empty unless INITDATA is pre-baked: with the student setting their
+      # own initdata, the deploy has no meaningful PCR8 to report.
+      coco_pcr8: "{{ _coco_pcr8 | default('') }}"
       osc_docs_url: "{{ ocp4_workload_coco_helm_install_osc_docs_url }}"
       trustee_docs_url: "{{ ocp4_workload_coco_helm_install_trustee_docs_url }}"
 
@@ -560,5 +580,5 @@
   ansible.builtin.debug:
     msg: >-
       CoCo stack installed: Trustee at {{ _coco_kbs_url }},
-      OSC peer pods on {{ _coco_location }} (RG {{ _coco_cluster_rg }}),
-      PCR8 {{ _coco_pcr8 }}
+      OSC peer pods on {{ _coco_location }} (RG {{ _coco_cluster_rg }}){% if _coco_pcr8 is defined %},
+      PCR8 {{ _coco_pcr8 }}{% endif %}
