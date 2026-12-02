@@ -18,6 +18,11 @@
     mode: "0755"
 
 - name: Get the Azure cloud provider configuration (IPI)
+  # Not found is a legitimate result (ARO clusters), so failed_when stays
+  # false; but a transient API error must be retried, not swallowed - a
+  # module failure registers a result without "resources", which used to
+  # crash the next task's conditional with "'dict object' has no attribute
+  # 'resources'" (seen on rtxqj).
   kubernetes.core.k8s_info:
     api_version: v1
     kind: ConfigMap
@@ -25,6 +30,12 @@
     namespace: openshift-config
   register: r_coco_ipi_cloud_conf
   failed_when: false
+  # failed_when rewrites "failed" to false in the registered result, so the
+  # probe is the "resources" key itself: a failed module call registers no
+  # "resources" at all, a successful not-found registers an empty list.
+  until: r_coco_ipi_cloud_conf.resources is defined
+  retries: 6
+  delay: 10
 
 - name: Get the cloud configuration ConfigMap (ARO)
   kubernetes.core.k8s_info:
@@ -34,17 +45,26 @@
     namespace: openshift-cloud-controller-manager
   register: r_coco_aro_cloud_conf
   failed_when: false
+  until: r_coco_aro_cloud_conf.resources is defined
+  retries: 6
+  delay: 10
 
 - name: Get the cluster Infrastructure
+  # Required (subscription, VNet, subnet, NSG ids come from it): retry
+  # until it actually returns, and fail loudly instead of registering a
+  # result without "resources" when the API is briefly unavailable (the
+  # single-node API server restarts around this stage).
   kubernetes.core.k8s_info:
     api_version: config.openshift.io/v1
     kind: Infrastructure
     name: cluster
   register: r_coco_infra
-  failed_when: false
+  until: r_coco_infra.resources | default([]) | length > 0
+  retries: 12
+  delay: 30
 
 - name: Read the cloud provider configuration (IPI)
-  when: r_coco_ipi_cloud_conf.resources | length > 0
+  when: r_coco_ipi_cloud_conf.resources | default([]) | length > 0
   ansible.builtin.set_fact:
     _coco_cloud_conf_raw: >-
       {{ r_coco_ipi_cloud_conf.resources[0].data['config']
@@ -53,7 +73,7 @@
 - name: Read the cloud provider configuration (ARO)
   when:
     - _coco_cloud_conf_raw is not defined
-    - r_coco_aro_cloud_conf.resources | length > 0
+    - r_coco_aro_cloud_conf.resources | default([]) | length > 0
   ansible.builtin.set_fact:
     _coco_cloud_conf_raw: "{{ r_coco_aro_cloud_conf.resources[0].data['cloud.conf'] }}"
 
@@ -128,7 +148,7 @@
 - name: Set Azure networking facts
   when:
     - not (_coco_facts_skip | default(false) | bool)
-    - r_coco_infra.resources | length > 0
+    - r_coco_infra.resources | default([]) | length > 0
   vars:
     _infra: "{{ r_coco_infra.resources[0].status }}"
     _infra_name: "{{ _infra.infrastructureName }}"
