@@ -100,6 +100,63 @@
     path: "{{ ocp4_workload_coco_workshop_users_tmp_htpasswd }}"
     state: absent
 
+- name: Extend the OAuth access token lifetime
+  # oc login stores a bearer OAuth token in each persona kubeconfig and
+  # nothing ever refreshes it: the terminal tabs only export KUBECONFIG, so
+  # when the token expires (default accessTokenMaxAgeSeconds, 24h) the tab
+  # is logged out of the cluster until someone logs in again by hand. Seven
+  # days outlives any lab run.
+  kubernetes.core.k8s:
+    state: patched
+    api_version: config.openshift.io/v1
+    kind: OAuth
+    name: cluster
+    definition:
+      spec:
+        tokenConfig:
+          accessTokenMaxAgeSeconds: >-
+            {{ ocp4_workload_coco_workshop_users_token_max_age_seconds | int }}
+
+- name: Restart the OAuth server to apply the token lifetime
+  # The oauth-server reads its configuration at startup: for a
+  # tokenConfig-only change the operator updates the configmap but does not
+  # roll the pods (observed on 4.22), so tokens would keep being minted
+  # with the previous lifetime until the server is restarted by hand.
+  kubernetes.core.k8s:
+    state: patched
+    api_version: apps/v1
+    kind: Deployment
+    name: oauth-openshift
+    namespace: openshift-authentication
+    definition:
+      spec:
+        template:
+          metadata:
+            annotations:
+              coco.workshop.users/oauth-restarted-at: "{{ now(utc=true, fmt='%Y%m%d%H%M%S') }}"
+
+- name: Wait for the OAuth server rollout
+  kubernetes.core.k8s_info:
+    api_version: apps/v1
+    kind: Deployment
+    name: oauth-openshift
+    namespace: openshift-authentication
+  register: r_coco_oauth_rollout
+  until:
+    - r_coco_oauth_rollout.resources | length > 0
+    - r_coco_oauth_rollout.resources[0].status.updatedReplicas | default(0) | int >= 1
+    - r_coco_oauth_rollout.resources[0].status.availableReplicas | default(0) | int >= 1
+  delay: 10
+  retries: 30
+
+- name: Let the OAuth server endpoints settle
+  # The rolling update briefly leaves the old and the new pod behind the
+  # service; give the old pod time to terminate so the persona logins below
+  # cannot be served by a server still minting tokens with the old
+  # lifetime.
+  ansible.builtin.pause:
+    seconds: 15
+
 # ---------------------------------------------------------------------------
 # Kubeconfigs (one per persona, owned by the bastion student user)
 # ---------------------------------------------------------------------------
@@ -144,6 +201,22 @@
     - "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
     - "{{ ocp4_workload_coco_workshop_users_devel_user }}"
     - "{{ ocp4_workload_coco_workshop_users_admin_user }}"
+
+- name: Enable oc tab completion for the workshop user
+  # All three persona terminal tabs (and any interactive SSH session) run
+  # as the student user, so one bashrc entry covers them all. Sourced from
+  # bashrc rather than dropped in ~/.local/share/bash-completion because
+  # the bastion image ships no bash-completion package to load it.
+  become: true
+  ansible.builtin.blockinfile:
+    path: "{{ ocp4_workload_coco_workshop_users_home }}/.bashrc"
+    marker: "# {mark} ANSIBLE MANAGED - oc completion"
+    block: |
+      source <(oc completion bash) 2>/dev/null || true
+    owner: "{{ ocp4_workload_coco_workshop_users_student }}"
+    group: users
+    mode: "0644"
+    create: true
 
 - name: Log in the workshop personas and write their kubeconfigs
   # KUBECONFIG is exported inside the script: environment: variables do not
@@ -239,6 +312,85 @@
         - apiGroup: rbac.authorization.k8s.io
           kind: User
           name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+
+- name: Give opsec read-only operator lifecycle metadata
+  # The console's Installed Operators / OperatorHub pages list OLM objects
+  # (catalogsources, CSVs, subscriptions, ...) at the cluster scope; without
+  # get/list the pages show danger alerts for the opsec persona. Read-only,
+  # same resource set as the admin persona's cluster role. Writing anywhere
+  # but trustee-operator-system stays forbidden.
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: coco-opsec-olm-viewer
+      rules:
+        - apiGroups: ["operators.coreos.com"]
+          resources:
+            - clusterserviceversions
+            - subscriptions
+            - operatorgroups
+            - installplans
+            - operators
+            - catalogsources
+          verbs: ["get", "list", "watch"]
+
+- name: Bind the opsec OLM viewer role
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: coco-opsec-olm-viewer
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: coco-opsec-olm-viewer
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: User
+          name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+
+- name: Give opsec and devel read-only namespace metadata
+  # `oc -n <TAB>` completes namespace names from the core namespaces list,
+  # which is all-or-nothing: without list permission the personas get zero
+  # candidates (admin already lists namespaces via its cluster role).
+  # Read-only metadata (names, labels); access to anything inside the
+  # namespaces is still governed by the persona bindings.
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: coco-persona-namespace-viewer
+      rules:
+        - apiGroups: [""]
+          resources: ["namespaces"]
+          verbs: ["get", "list", "watch"]
+
+- name: Bind the persona namespace viewer role
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: coco-persona-namespace-viewer
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: coco-persona-namespace-viewer
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: User
+          name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+        - apiGroup: rbac.authorization.k8s.io
+          kind: User
+          name: "{{ ocp4_workload_coco_workshop_users_devel_user }}"
 
 - name: Give devel edit access to the workload namespaces
   kubernetes.core.k8s:
