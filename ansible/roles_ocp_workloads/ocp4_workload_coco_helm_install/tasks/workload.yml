@@ -31,6 +31,43 @@
     state: directory
     mode: "0755"
 
+- name: Resolve the workshop student uid
+  # The coco-tools storage root and workdir must be owned by the student:
+  # podman records the initializing user's runroot in its database, so a
+  # storage root initialized by the workload user can never be used by the
+  # student ("database run root ... does not match", seen on d89rh), and
+  # the guide's exercises run coco-tools as the student.
+  ansible.builtin.command: id -u {{ ocp4_workload_coco_helm_install_student }}
+  register: r_coco_student_id
+  changed_when: false
+
+- name: Set the student uid fact
+  ansible.builtin.set_fact:
+    _coco_student_uid: "{{ r_coco_student_id.stdout | trim }}"
+
+- name: Ensure the student runtime directory exists
+  # Rootless podman needs /run/user/<uid>; during the deploy there is no
+  # login session for the student yet, so create it (logind takes over
+  # managing it once the student connects).
+  become: true
+  ansible.builtin.file:
+    path: "/run/user/{{ _coco_student_uid }}"
+    state: directory
+    owner: "{{ ocp4_workload_coco_helm_install_student }}"
+    group: users
+    mode: "0700"
+
+- name: Ensure the student work directory exists
+  # Holds the inputs and outputs of the student-run coco-tools invocations
+  # (pull secret, initdata, RVPS reference values).
+  become: true
+  ansible.builtin.file:
+    path: "{{ ocp4_workload_coco_helm_install_student_workdir }}"
+    state: directory
+    owner: "{{ ocp4_workload_coco_helm_install_student }}"
+    group: users
+    mode: "0755"
+
 - name: Get cluster ingress domain
   kubernetes.core.k8s_info:
     api_version: config.openshift.io/v1
@@ -308,18 +345,21 @@
   # also feeds the INITDATA encoding, the PCR8 measurement and veritas.
   # Without the flag nothing is rendered — the student sets their own
   # initdata per the guide, and no PCR8 reference value is registered for
-  # an initdata the deploy never applied.
+  # an initdata the deploy never applied. Rendered into the student-owned
+  # workdir (see the uid task above for why the student must own it).
   when: ocp4_workload_coco_helm_install_initdata_enabled | bool
+  become: true
+  become_user: "{{ ocp4_workload_coco_helm_install_student }}"
   ansible.builtin.template:
     src: initdata.toml.j2
-    dest: "{{ ocp4_workload_coco_helm_install_workdir }}/initdata.toml"
+    dest: "{{ ocp4_workload_coco_helm_install_student_workdir }}/initdata.toml"
     mode: "0644"
 
 - name: Encode INITDATA (gzip + base64)
   when: ocp4_workload_coco_helm_install_initdata_enabled | bool
   ansible.builtin.shell: |
     set -euo pipefail
-    gzip -9 -c {{ ocp4_workload_coco_helm_install_workdir }}/initdata.toml | base64 -w0
+    gzip -9 -c {{ ocp4_workload_coco_helm_install_student_workdir }}/initdata.toml | base64 -w0
   register: r_coco_initdata
   changed_when: false
 
@@ -332,14 +372,14 @@
   # PCR8 = sha256(32 zero bytes || sha256(initdata.toml)), the same value the
   # guide computes with xxd; python3 avoids depending on vim-common. Only
   # meaningful for the pre-baked initdata; when the student sets their own
-  # initdata they register its PCR8 themselves (guide: configure-trustee).
+  # initdata they register their PCR8 themselves (guide: configure-trustee).
   when: ocp4_workload_coco_helm_install_initdata_enabled | bool
   ansible.builtin.shell: |
     set -euo pipefail
     python3 - <<'PY'
     import hashlib
 
-    with open("{{ ocp4_workload_coco_helm_install_workdir }}/initdata.toml", "rb") as f:
+    with open("{{ ocp4_workload_coco_helm_install_student_workdir }}/initdata.toml", "rb") as f:
         digest = hashlib.sha256(f.read()).digest()
 
     print(hashlib.sha256(b"\x00" * 32 + digest).hexdigest())
@@ -360,10 +400,14 @@
     namespace: openshift-config
   register: r_coco_pull_secret
 
-- name: Write cluster pull secret for podman
+- name: Write cluster pull secret for the student tools
+  # Written as the student into the student-owned workdir: veritas runs as
+  # the student and mounts it.
+  become: true
+  become_user: "{{ ocp4_workload_coco_helm_install_student }}"
   ansible.builtin.copy:
     content: "{{ r_coco_pull_secret.resources[0].data['.dockerconfigjson'] | b64decode }}"
-    dest: "{{ ocp4_workload_coco_helm_install_workdir }}/cluster-pull-secret.json"
+    dest: "{{ ocp4_workload_coco_helm_install_student_workdir }}/cluster-pull-secret.json"
     mode: "0600"
 
 - name: Ensure the podman storage root exists
@@ -376,13 +420,21 @@
   ansible.builtin.file:
     path: "{{ ocp4_workload_coco_helm_install_podman_root }}"
     state: directory
-    owner: "{{ ansible_user }}"
+    owner: "{{ ocp4_workload_coco_helm_install_student }}"
     group: users
     mode: "0755"
 
 - name: Pull CoCo tools image
+  # Runs as the student with the student's runroot: podman records the
+  # initializing user's runroot in its database, and the guide's exercises
+  # reuse this storage root as the student — the runroot recorded here
+  # (/run/user/<student uid>/containers) is exactly what the student's
+  # login sessions resolve to.
+  become: true
+  become_user: "{{ ocp4_workload_coco_helm_install_student }}"
   ansible.builtin.command: >-
     podman --root {{ ocp4_workload_coco_helm_install_podman_root }}
+    --runroot /run/user/{{ _coco_student_uid }}/containers
     pull {{ ocp4_workload_coco_helm_install_coco_tools_image }}
   register: r_coco_tools_pull
   retries: "{{ ocp4_workload_coco_helm_install_podman_pull_retries | int }}"
@@ -401,18 +453,23 @@
   # all, so it registers no PCR8 reference value — the student's own
   # initdata (guide: configure-trustee / custom-initdata) would measure
   # differently and must be registered by them.
+  #
+  # Runs as the student like the pull above, with the same runroot.
   vars:
     _coco_veritas_initdata_opts: >-
-      {{ ('-v ' ~ ocp4_workload_coco_helm_install_workdir
+      {{ ('-v ' ~ ocp4_workload_coco_helm_install_student_workdir
           ~ '/initdata.toml:/initdata.toml:Z --initdata /initdata.toml')
          if ocp4_workload_coco_helm_install_initdata_enabled | bool else '' }}
+  become: true
+  become_user: "{{ ocp4_workload_coco_helm_install_student }}"
   ansible.builtin.command: >-
     podman --root {{ ocp4_workload_coco_helm_install_podman_root }}
+    --runroot /run/user/{{ _coco_student_uid }}/containers
     run --rm
     --security-opt label=disable
-    -v {{ ocp4_workload_coco_helm_install_workdir }}:/workdir:Z
+    -v {{ ocp4_workload_coco_helm_install_student_workdir }}:/workdir:Z
     -w /workdir
-    -v {{ ocp4_workload_coco_helm_install_workdir }}/cluster-pull-secret.json:/pull-secret.json:Z
+    -v {{ ocp4_workload_coco_helm_install_student_workdir }}/cluster-pull-secret.json:/pull-secret.json:Z
     {{ _coco_veritas_initdata_opts }}
     -e REGISTRY_AUTH_FILE=/pull-secret.json
     {{ ocp4_workload_coco_helm_install_coco_tools_image }}
@@ -432,7 +489,7 @@
   # slurp runs on the bastion, where veritas wrote the file; a file lookup
   # would run on the controller and never find it.
   ansible.builtin.slurp:
-    src: "{{ ocp4_workload_coco_helm_install_workdir }}/rvps-reference-values.yaml"
+    src: "{{ ocp4_workload_coco_helm_install_student_workdir }}/rvps-reference-values.yaml"
   register: r_coco_rvps
 
 - name: Apply RVPS reference values
