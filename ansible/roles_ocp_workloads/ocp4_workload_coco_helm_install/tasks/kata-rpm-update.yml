@@ -1,0 +1,75 @@
+---
+# Optional custom kata-containers RPM upgrade.
+#
+# Mirrors helpers/update-kata-rpm.sh from the workshop repository (the
+# role already clones that repository for the charts):
+#   * find the node labeled workerType=kataWorker
+#   * create an `oc debug node/<node>` pod
+#   * download the RPM (direct URL on the node, or Google Drive on the
+#     bastion with gdown)
+#   * ostree admin unlock --hotfix, rpm -Uvh --force
+#   * reboot the node, wait for it to become Ready again
+#   * verify the installed kata-containers version after the reboot
+#
+# The script refuses to run unless the kata-remote RuntimeClass exists,
+# which is why this is included after the RuntimeClass wait above.
+
+- name: Validate the custom Kata RPM source
+  ansible.builtin.assert:
+    that:
+      - >-
+        (ocp4_workload_coco_helm_install_kata_rpm_url | default('') | length > 0)
+        or
+        (ocp4_workload_coco_helm_install_kata_rpm_gdrive_id | default('') | length > 0)
+    fail_msg: >-
+      ocp4_workload_coco_helm_install_kata_rpm_enabled is true but neither
+      ocp4_workload_coco_helm_install_kata_rpm_url nor
+      ocp4_workload_coco_helm_install_kata_rpm_gdrive_id is set.
+    quiet: true
+
+- name: Check for the Kata RPM helper script
+  ansible.builtin.stat:
+    path: "{{ ocp4_workload_coco_helm_install_charts_dir }}/helpers/update-kata-rpm.sh"
+  register: r_coco_kata_rpm_helper
+
+- name: Fail when the Kata RPM helper script is missing
+  when: not r_coco_kata_rpm_helper.stat.exists
+  ansible.builtin.fail:
+    msg: >-
+      {{ ocp4_workload_coco_helm_install_charts_dir }}/helpers/update-kata-rpm.sh
+      was not found in the cloned workshop repository
+      ({{ ocp4_workload_coco_helm_install_charts_repo }},
+      ref {{ ocp4_workload_coco_helm_install_charts_repo_ref }}).
+
+- name: Ensure gdown is installed when the RPM comes from Google Drive
+  when: ocp4_workload_coco_helm_install_kata_rpm_url | default('') | length == 0
+  block:
+    - name: Check for gdown
+      ansible.builtin.shell: |
+        command -v gdown >/dev/null 2>&1 || \
+          test -x "/home/{{ ocp4_workload_coco_helm_install_student }}/.local/bin/gdown"
+      register: r_coco_gdown
+      changed_when: false
+      failed_when: false
+
+    - name: Install gdown for the bastion user
+      when: r_coco_gdown.rc != 0
+      ansible.builtin.command: python3 -m pip install --user gdown
+      register: r_coco_gdown_install
+      changed_when: r_coco_gdown_install.rc == 0
+      # Retried: the bastion reaches PyPI over the public network.
+      retries: 3
+      delay: 10
+      until: r_coco_gdown_install is success
+
+- name: Install the custom kata-containers RPM
+  environment:
+    RPM_URL: "{{ ocp4_workload_coco_helm_install_kata_rpm_url }}"
+    GDRIVE_ID: "{{ ocp4_workload_coco_helm_install_kata_rpm_gdrive_id }}"
+    # gdown from `pip install --user` lands in ~/.local/bin.
+    PATH: "/home/{{ ocp4_workload_coco_helm_install_student }}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+  ansible.builtin.shell: |
+    set -euo pipefail
+    bash "{{ ocp4_workload_coco_helm_install_charts_dir }}/helpers/update-kata-rpm.sh"
+  register: r_coco_kata_rpm
+  changed_when: r_coco_kata_rpm.rc == 0
