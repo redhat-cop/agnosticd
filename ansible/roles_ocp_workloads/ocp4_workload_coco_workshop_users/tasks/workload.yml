@@ -183,6 +183,21 @@
   changed_when: false
   failed_when: false
 
+- name: Ensure the podman storage root exists
+  # Rootless podman defaults to the student's home, which on the default RHEL
+  # bastion image is a 960MB logical volume — too small for the ~1GB
+  # coco-tools image. Use the same dedicated storage root, ownership and mode
+  # as ocp4_workload_coco_helm_install; create it only when missing (the file
+  # module is idempotent) so the guide's podman/veritas exercises work even
+  # when the CoCo stack is installed by hand instead of by the helm role.
+  become: true
+  ansible.builtin.file:
+    path: "{{ ocp4_workload_coco_workshop_users_podman_root }}"
+    state: directory
+    owner: "{{ ocp4_workload_coco_workshop_users_student }}"
+    group: users
+    mode: "0755"
+
 - name: Ensure the .kube directory is owned by the student user
   become: true
   ansible.builtin.file:
@@ -277,15 +292,15 @@
 # ---------------------------------------------------------------------------
 
 - name: Ensure the workshop narrative namespaces exist
-  # fraud-detection and trustee-operator-system are part of the persona
-  # matrix; create them when missing (the same approach as the ARO
-  # workshop) so the bindings are deterministic. ocp4_workload_
-  # coco_helm_install applies the CoCo stack into trustee-operator-system
-  # later; creating the namespace first is harmless. malicious is the
-  # admin-only namespace the guide's oc debug exercise uses; it must exist
-  # here, before the namespace enumeration below, so the admin persona
-  # gets its RoleBinding in it (a namespace created afterwards has no
-  # bindings - admin could not even run oc debug -n malicious there).
+  # fraud-detection, trustee-operator-system and cert-manager-operator are
+  # part of the persona matrix; create them when missing (the same approach
+  # as the ARO workshop) so the bindings are deterministic. ocp4_workload_
+  # coco_helm_install applies the CoCo stack into these namespaces later;
+  # creating them first is harmless. malicious is the admin-only namespace
+  # the guide's oc debug exercise uses; it must exist here, before the
+  # namespace enumeration below, so the admin persona gets its RoleBinding
+  # in it (a namespace created afterwards has no bindings - admin could not
+  # even run oc debug -n malicious there).
   kubernetes.core.k8s:
     state: present
     definition:
@@ -295,6 +310,8 @@
         name: "{{ item }}"
   loop: "{{ ocp4_workload_coco_workshop_users_devel_namespaces
             + [ocp4_workload_coco_workshop_users_trustee_namespace]
+            + [ocp4_workload_coco_workshop_users_cert_manager_namespace]
+            + [ocp4_workload_coco_workshop_users_cert_manager_operand_namespace]
             + [ocp4_workload_coco_workshop_users_malicious_namespace] }}"
 
 - name: List existing namespaces
@@ -318,6 +335,211 @@
         apiGroup: rbac.authorization.k8s.io
         kind: ClusterRole
         name: admin
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: User
+          name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+
+- name: Apply the opsec Trustee installer ClusterRole
+  # The default `admin` ClusterRole grants namespaced administration but
+  # not write access to OLM objects, so installing the Trustee operator
+  # (OperatorGroup + Subscription) as opsec fails with
+  # "operatorgroups.operators.coreos.com is forbidden". Grant the OLM
+  # writes in the Trustee namespace only; the RoleBinding below scopes it.
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: coco-opsec-trustee-installer
+      rules:
+        - apiGroups: ["operators.coreos.com"]
+          resources:
+            - operatorgroups
+            - subscriptions
+            - installplans
+            - clusterserviceversions
+            - catalogsources
+          verbs: ["*"]
+
+- name: Bind the opsec Trustee installer role
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: coco-opsec-trustee-installer
+        namespace: "{{ ocp4_workload_coco_workshop_users_trustee_namespace }}"
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: coco-opsec-trustee-installer
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: User
+          name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+
+- name: Bind the opsec Trustee installer role in the cert-manager namespace
+  # cert-manager is installed by the same opsec persona as a Trustee
+  # prerequisite (guide: install-trustee), so it needs the same OLM write
+  # access there.
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: coco-opsec-trustee-installer
+        namespace: "{{ ocp4_workload_coco_workshop_users_cert_manager_namespace }}"
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: coco-opsec-trustee-installer
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: User
+          name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+
+- name: Apply the opsec Trustee namespace patch ClusterRole
+  # The install manifests include the (already existing) Trustee
+  # Namespace, and `oc apply` therefore patches the Namespace object.
+  # Namespaces are cluster-scoped, so this needs a ClusterRoleBinding;
+  # resourceNames keeps it to the Trustee namespace.
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: coco-opsec-trustee-namespace-patch
+      rules:
+        - apiGroups: [""]
+          resources: ["namespaces"]
+          verbs: ["get", "patch", "update"]
+          resourceNames:
+            - "{{ ocp4_workload_coco_workshop_users_trustee_namespace }}"
+
+- name: Bind the opsec Trustee namespace patch role
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: coco-opsec-trustee-namespace-patch
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: coco-opsec-trustee-namespace-patch
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: User
+          name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+
+- name: Apply the opsec cert-manager operand viewer ClusterRole
+  # configure-trustee.sh waits for the cert-manager webhook deployment and
+  # reads its endpoints in the operand namespace (cert-manager), which is
+  # not covered by the operator-install namespace.
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: coco-opsec-cert-manager-viewer
+      rules:
+        - apiGroups: ["apps"]
+          resources: ["deployments"]
+          verbs: ["get", "list", "watch"]
+        - apiGroups: [""]
+          resources: ["endpoints", "services", "pods"]
+          verbs: ["get", "list", "watch"]
+
+- name: Bind the opsec cert-manager operand viewer role
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: coco-opsec-cert-manager-viewer
+        namespace: "{{ ocp4_workload_coco_workshop_users_cert_manager_operand_namespace }}"
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: coco-opsec-cert-manager-viewer
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: User
+          name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+
+- name: Apply the opsec cluster config viewer ClusterRole
+  # configure-trustee.sh derives the route domain from
+  # ingress.config.openshift.io/cluster, a cluster-scoped object.
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: coco-opsec-cluster-config-viewer
+      rules:
+        - apiGroups: ["config.openshift.io"]
+          resources: ["ingresses"]
+          verbs: ["get"]
+          resourceNames:
+            - cluster
+
+- name: Bind the opsec cluster config viewer role
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: coco-opsec-cluster-config-viewer
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: coco-opsec-cluster-config-viewer
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: User
+          name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+
+- name: Apply the opsec pull secret reader Role
+  # configure-trustee.sh pulls the cluster pull secret from
+  # openshift-config to run veritas against the dm-verity image.
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata:
+        name: coco-opsec-pull-secret-reader
+        namespace: openshift-config
+      rules:
+        - apiGroups: [""]
+          resources: ["secrets"]
+          verbs: ["get"]
+          resourceNames:
+            - pull-secret
+
+- name: Bind the opsec pull secret reader role
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: coco-opsec-pull-secret-reader
+        namespace: openshift-config
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: Role
+        name: coco-opsec-pull-secret-reader
       subjects:
         - apiGroup: rbac.authorization.k8s.io
           kind: User
