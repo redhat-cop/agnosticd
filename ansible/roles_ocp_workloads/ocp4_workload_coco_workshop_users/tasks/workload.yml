@@ -312,7 +312,20 @@
             + [ocp4_workload_coco_workshop_users_trustee_namespace]
             + [ocp4_workload_coco_workshop_users_cert_manager_namespace]
             + [ocp4_workload_coco_workshop_users_cert_manager_operand_namespace]
+            + [ocp4_workload_coco_workshop_users_osc_namespace]
             + [ocp4_workload_coco_workshop_users_malicious_namespace] }}"
+
+- name: Grant the privileged SCC to the admin debug namespace service account
+  # The Kata RPM helper (update-kata-rpm.sh) runs `oc debug node/...` in
+  # the admin-only namespace (malicious). oc debug pods use that
+  # namespace's default service account, which needs the privileged SCC.
+  # Scoping the grant here keeps it away from default, where the devel
+  # persona has edit access.
+  ansible.builtin.command: >-
+    oc adm policy add-scc-to-user privileged -z default
+    -n {{ ocp4_workload_coco_workshop_users_malicious_namespace }}
+  register: r_coco_admin_debug_scc
+  changed_when: "'added to' in r_coco_admin_debug_scc.stdout"
 
 - name: List existing namespaces
   kubernetes.core.k8s_info:
@@ -438,10 +451,12 @@
           kind: User
           name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
 
-- name: Apply the opsec cert-manager operand viewer ClusterRole
-  # configure-trustee.sh waits for the cert-manager webhook deployment and
-  # reads its endpoints in the operand namespace (cert-manager), which is
-  # not covered by the operator-install namespace.
+- name: Apply the opsec cert-manager viewer ClusterRole
+  # opsec installs cert-manager and then watches it become ready. The
+  # controller-manager Deployment lives in the operator namespace
+  # (cert-manager-operator), while the webhook Deployment/endpoints live in
+  # the operand namespace (cert-manager); neither is covered by the OLM
+  # roles. Read-only, bound per namespace below.
   kubernetes.core.k8s:
     state: present
     definition:
@@ -457,7 +472,12 @@
           resources: ["endpoints", "services", "pods"]
           verbs: ["get", "list", "watch"]
 
-- name: Bind the opsec cert-manager operand viewer role
+- name: Bind the opsec cert-manager viewer role
+  # RoleBindings are namespace-scoped, so the same ClusterRole is bound in
+  # both the operator and the operand namespace: the operator namespace has
+  # the operator's controller-manager Deployment, the operand namespace has
+  # the webhook Deployment and its endpoints that configure-trustee.sh waits
+  # for.
   kubernetes.core.k8s:
     state: present
     definition:
@@ -465,7 +485,7 @@
       kind: RoleBinding
       metadata:
         name: coco-opsec-cert-manager-viewer
-        namespace: "{{ ocp4_workload_coco_workshop_users_cert_manager_operand_namespace }}"
+        namespace: "{{ item }}"
       roleRef:
         apiGroup: rbac.authorization.k8s.io
         kind: ClusterRole
@@ -474,6 +494,9 @@
         - apiGroup: rbac.authorization.k8s.io
           kind: User
           name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+  loop:
+    - "{{ ocp4_workload_coco_workshop_users_cert_manager_namespace }}"
+    - "{{ ocp4_workload_coco_workshop_users_cert_manager_operand_namespace }}"
 
 - name: Apply the opsec cluster config viewer ClusterRole
   # configure-trustee.sh derives the route domain from
