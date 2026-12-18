@@ -6,6 +6,19 @@
 # created by ocp4_workload_authentication are extended, never replaced.
 # No OS users and no tmux: every terminal tab SSHes to the bastion as
 # {{ student_name }} and only exports a different KUBECONFIG.
+#
+# Two defences against the API server being unavailable mid-run, both caused
+# by this workload itself: the OAuth token lifetime change rolls
+# oauth-openshift and, a couple of minutes later, the kube-apiserver (on a
+# single node: the only one), which makes every call fail with "Connection
+# refused" for the length of the restart.
+#   - the settle/wait pair after the OAuth restart waits that rollout out;
+#   - every API call carries until/retries/delay
+#     (ocp4_workload_coco_workshop_users_api_retries x api_delay) so a window
+#     that is still missed only costs time. All the calls are idempotent.
+# The tasks that already had their own retry loop (OAuth rollout, persona
+# logins, Infrastructure read) and the ones with failed_when: false keep
+# theirs.
 # ---------------------------------------------------------------------------
 
 - name: Get OAuth cluster configuration
@@ -14,6 +27,9 @@
     kind: OAuth
     name: cluster
   register: r_coco_oauth
+  until: r_coco_oauth is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Find an existing HTPasswd identity provider
   ansible.builtin.set_fact:
@@ -34,6 +50,9 @@
     name: "{{ _coco_htpasswd_secret }}"
     namespace: openshift-config
   register: r_coco_htpasswd_secret
+  until: r_coco_htpasswd_secret is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Write the current htpasswd database to a working file
   ansible.builtin.copy:
@@ -74,6 +93,10 @@
       type: Opaque
       data:
         htpasswd: "{{ r_coco_htpasswd_file.content }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Add an HTPasswd identity provider when none exists
   when: _coco_htpasswd_idps | length == 0
@@ -94,6 +117,10 @@
                  'type': 'HTPasswd',
                  'htpasswd': {'fileData': {'name': _coco_htpasswd_secret}}
                }] }}
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Remove the temporary htpasswd file
   ansible.builtin.file:
@@ -112,6 +139,12 @@
   # field ("accessTokenMaxAgeSeconds in body must be of type integer", seen
   # on 6kqkd). As a string definition the module YAML-parses it, and the
   # unquoted number becomes a real integer.
+  #
+  # Set the lifetime to 0 to leave the OAuth configuration alone: the patch
+  # and the restart below are then skipped, so tokens keep the 24h default
+  # but the cluster is not touched (see the settle/wait tasks further down
+  # for why that is worth having).
+  when: ocp4_workload_coco_workshop_users_token_max_age_seconds | int > 0
   kubernetes.core.k8s:
     state: patched
     api_version: config.openshift.io/v1
@@ -121,12 +154,17 @@
       spec:
         tokenConfig:
           accessTokenMaxAgeSeconds: {{ ocp4_workload_coco_workshop_users_token_max_age_seconds | int }}
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Restart the OAuth server to apply the token lifetime
   # The oauth-server reads its configuration at startup: for a
   # tokenConfig-only change the operator updates the configmap but does not
   # roll the pods (observed on 4.22), so tokens would keep being minted
   # with the previous lifetime until the server is restarted by hand.
+  when: ocp4_workload_coco_workshop_users_token_max_age_seconds | int > 0
   kubernetes.core.k8s:
     state: patched
     api_version: apps/v1
@@ -139,8 +177,13 @@
           metadata:
             annotations:
               coco.workshop.users/oauth-restarted-at: "{{ now(utc=true, fmt='%Y%m%d%H%M%S') }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Wait for the OAuth server rollout
+  when: ocp4_workload_coco_workshop_users_token_max_age_seconds | int > 0
   kubernetes.core.k8s_info:
     api_version: apps/v1
     kind: Deployment
@@ -161,6 +204,55 @@
   # lifetime.
   ansible.builtin.pause:
     seconds: 15
+
+- name: Let the OAuth change ripple through the control plane
+  # Measured on three deployments (zf2h4, bhtfn, zn49s): the API server stops
+  # accepting connections 2:02-2:05 after the Deployment patch above, and the
+  # task that dies is whichever one happens to be in flight (a RoleBinding on
+  # one run, the namespace list on the other two). The delay is the same to
+  # the second across clusters, so it is a consequence of this change, not
+  # background flakiness. On a single node the only kube-apiserver restarts:
+  # the OAuth metadata it serves from openshift-config-managed changes with
+  # the OAuth config, and the kube-apiserver-operator rolls a new revision.
+  # Give the operator time to start that rollout before waiting on it below.
+  when: ocp4_workload_coco_workshop_users_token_max_age_seconds | int > 0
+  ansible.builtin.pause:
+    seconds: "{{ ocp4_workload_coco_workshop_users_oauth_kas_settle_seconds | int }}"
+
+- name: Wait for the kube-apiserver and etcd operators to settle again
+  # oc wait fails while the API is down, which is exactly the window this
+  # waits out; it is retried, so a restarting apiserver does not fail the
+  # run. Available/Progressing/Degraded together cover "a revision is being
+  # rolled" and "the revision did not come up".
+  when: ocp4_workload_coco_workshop_users_token_max_age_seconds | int > 0
+  ansible.builtin.command: >-
+    oc wait
+    --for=condition=Available=True
+    --for=condition=Progressing=False
+    --for=condition=Degraded=False
+    co/kube-apiserver co/etcd
+    --timeout={{ ocp4_workload_coco_workshop_users_oauth_kas_wait_timeout | int }}s
+  register: r_coco_kas_settle
+  changed_when: false
+  until: r_coco_kas_settle is success
+  retries: "{{ ocp4_workload_coco_workshop_users_oauth_kas_wait_retries | int }}"
+  delay: 15
+
+- name: Read the kube-apiserver pods (diagnostic)
+  # The static pods are named after their revision and carry their restart
+  # count, so the log shows whether the API server restarted during this
+  # run and when. Never fatal: this is evidence, not a gate.
+  when: ocp4_workload_coco_workshop_users_token_max_age_seconds | int > 0
+  ansible.builtin.command: >-
+    oc get pods -n openshift-kube-apiserver -o wide --no-headers
+  register: r_coco_kas_pods
+  changed_when: false
+  failed_when: false
+
+- name: Report the kube-apiserver pods (diagnostic)
+  when: ocp4_workload_coco_workshop_users_token_max_age_seconds | int > 0
+  ansible.builtin.debug:
+    msg: "{{ r_coco_kas_pods.stdout_lines | default(['(unavailable: ' ~ (r_coco_kas_pods.msg | default('API unreachable')) ~ ')']) }}"
 
 # ---------------------------------------------------------------------------
 # Kubeconfigs (one per persona, owned by the bastion student user)
@@ -314,6 +406,10 @@
             + [ocp4_workload_coco_workshop_users_cert_manager_operand_namespace]
             + [ocp4_workload_coco_workshop_users_osc_namespace]
             + [ocp4_workload_coco_workshop_users_malicious_namespace] }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Grant the privileged SCC to the admin debug namespace service account
   # The Kata RPM helper (update-kata-rpm.sh) runs `oc debug node/...` in
@@ -332,6 +428,9 @@
     api_version: v1
     kind: Namespace
   register: r_coco_namespaces
+  until: r_coco_namespaces is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Give opsec admin access to the Trustee namespace
   # opsec is the guardian of the Trustee namespace: full access there and
@@ -352,6 +451,10 @@
         - apiGroup: rbac.authorization.k8s.io
           kind: User
           name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Apply the opsec Trustee installer ClusterRole
   # The default `admin` ClusterRole grants namespaced administration but
@@ -375,6 +478,10 @@
             - clusterserviceversions
             - catalogsources
           verbs: ["*"]
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Bind the opsec Trustee installer role
   kubernetes.core.k8s:
@@ -393,6 +500,10 @@
         - apiGroup: rbac.authorization.k8s.io
           kind: User
           name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Bind the opsec Trustee installer role in the cert-manager namespace
   # cert-manager is installed by the same opsec persona as a Trustee
@@ -414,6 +525,10 @@
         - apiGroup: rbac.authorization.k8s.io
           kind: User
           name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Apply the opsec Trustee namespace patch ClusterRole
   # The install manifests include the (already existing) Trustee
@@ -433,6 +548,10 @@
           verbs: ["get", "patch", "update"]
           resourceNames:
             - "{{ ocp4_workload_coco_workshop_users_trustee_namespace }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Bind the opsec Trustee namespace patch role
   kubernetes.core.k8s:
@@ -450,6 +569,10 @@
         - apiGroup: rbac.authorization.k8s.io
           kind: User
           name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Apply the opsec cert-manager viewer ClusterRole
   # opsec installs cert-manager and then watches it become ready. The
@@ -471,6 +594,10 @@
         - apiGroups: [""]
           resources: ["endpoints", "services", "pods"]
           verbs: ["get", "list", "watch"]
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Bind the opsec cert-manager viewer role
   # RoleBindings are namespace-scoped, so the same ClusterRole is bound in
@@ -497,6 +624,10 @@
   loop:
     - "{{ ocp4_workload_coco_workshop_users_cert_manager_namespace }}"
     - "{{ ocp4_workload_coco_workshop_users_cert_manager_operand_namespace }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Apply the opsec cluster config viewer ClusterRole
   # configure-trustee.sh derives the route domain from
@@ -514,6 +645,10 @@
           verbs: ["get"]
           resourceNames:
             - cluster
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Bind the opsec cluster config viewer role
   kubernetes.core.k8s:
@@ -531,6 +666,10 @@
         - apiGroup: rbac.authorization.k8s.io
           kind: User
           name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Apply the opsec pull secret reader Role
   # configure-trustee.sh pulls the cluster pull secret from
@@ -549,6 +688,10 @@
           verbs: ["get"]
           resourceNames:
             - pull-secret
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Bind the opsec pull secret reader role
   kubernetes.core.k8s:
@@ -567,6 +710,10 @@
         - apiGroup: rbac.authorization.k8s.io
           kind: User
           name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Give opsec read-only operator lifecycle metadata
   # The console's Installed Operators / OperatorHub pages list OLM objects
@@ -591,6 +738,10 @@
             - operators
             - catalogsources
           verbs: ["get", "list", "watch"]
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Bind the opsec OLM viewer role
   kubernetes.core.k8s:
@@ -608,6 +759,10 @@
         - apiGroup: rbac.authorization.k8s.io
           kind: User
           name: "{{ ocp4_workload_coco_workshop_users_opsec_user }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Give opsec and devel read-only namespace metadata
   # `oc -n <TAB>` completes namespace names from the core namespaces list,
@@ -626,6 +781,10 @@
         - apiGroups: [""]
           resources: ["namespaces"]
           verbs: ["get", "list", "watch"]
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Bind the persona namespace viewer role
   kubernetes.core.k8s:
@@ -646,6 +805,10 @@
         - apiGroup: rbac.authorization.k8s.io
           kind: User
           name: "{{ ocp4_workload_coco_workshop_users_devel_user }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Give devel edit access to the workload namespaces
   kubernetes.core.k8s:
@@ -666,6 +829,10 @@
           name: "{{ ocp4_workload_coco_workshop_users_devel_user }}"
   loop: "{{ ocp4_workload_coco_workshop_users_devel_namespaces
             | intersect(r_coco_namespaces.resources | map(attribute='metadata.name') | list) }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Remove the cluster-admin binding granted by ocp4_workload_authentication
   # This lab's admin persona is a workload administrator (like the ARO
@@ -677,6 +844,10 @@
     api_version: rbac.authorization.k8s.io/v1
     kind: ClusterRoleBinding
     name: "cluster-admin-{{ ocp4_workload_coco_workshop_users_admin_user }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Apply the admin cluster-scoped ClusterRole
   # Full cluster-scoped access (nodes, namespaces, operators, machine
@@ -722,6 +893,10 @@
         - apiGroups: ["operators.coreos.com"]
           resources: ["clusterserviceversions", "subscriptions", "operatorgroups", "installplans", "operators", "catalogsources"]
           verbs: ["get", "list", "watch"]
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Bind the cluster-scoped admin role
   kubernetes.core.k8s:
@@ -739,6 +914,10 @@
         - apiGroup: rbac.authorization.k8s.io
           kind: User
           name: "{{ ocp4_workload_coco_workshop_users_admin_user }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Apply the admin namespace ClusterRole
   # Unrestricted within a namespace (same shape as cluster-admin's
@@ -755,6 +934,10 @@
         - apiGroups: ["*"]
           resources: ["*"]
           verbs: ["*"]
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Give the admin persona full access to every namespace except the excluded ones
   # RBAC cannot subtract a namespace from a cluster-wide grant, so full
@@ -780,6 +963,10 @@
           name: "{{ ocp4_workload_coco_workshop_users_admin_user }}"
   loop: "{{ (r_coco_namespaces.resources | map(attribute='metadata.name') | list)
             | difference(ocp4_workload_coco_workshop_users_admin_excluded_namespaces) }}"
+  register: r_coco_api_call
+  until: r_coco_api_call is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 # ---------------------------------------------------------------------------
 # Showroom data
@@ -791,6 +978,9 @@
     kind: Ingress
     name: cluster
   register: r_coco_ingress
+  until: r_coco_ingress is success
+  retries: "{{ ocp4_workload_coco_workshop_users_api_retries }}"
+  delay: "{{ ocp4_workload_coco_workshop_users_api_delay }}"
 
 - name: Get the cluster resource group
   # The guide's Azure CLI steps run against the cluster's resource group
